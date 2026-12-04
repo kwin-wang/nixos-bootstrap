@@ -112,7 +112,8 @@ if [ "$BUILD_ONLY" -eq 0 ] && [ -z "$TARGET_SSH" ]; then
   exit 1
 fi
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nixos-bootstrap.XXXXXX")"
+mkdir -p "$CACHE_DIR"
+WORK_DIR="$(mktemp -d "$CACHE_DIR/work.XXXXXX")"
 cleanup() {
   rm -rf "$WORK_DIR"
 }
