@@ -242,26 +242,50 @@ DEPLOY_PUBKEY="$(cat "$WORK_DIR/deploy_key.pub")"
 echo "Authorizing ephemeral deploy key on $TARGET_SSH..."
 ssh -p "$SSH_PORT" "$TARGET_SSH" "mkdir -p /root/.ssh && chmod 700 /root/.ssh && printf '%s\n' '$DEPLOY_PUBKEY' >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
 
-SUBSTITUTERS_OPT="https://cache.nixos.org"
+echo "Booting $TARGET_SSH into NixOS kexec installer..."
+scp -P "$SSH_PORT" -i "$WORK_DIR/deploy_key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  "$KEXEC_TARBALL" "$TARGET_SSH:/tmp/nixos-kexec.tar.gz"
+ssh -p "$SSH_PORT" -i "$WORK_DIR/deploy_key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$TARGET_SSH" \
+  "mkdir -p /tmp/kexec && tar -xzf /tmp/nixos-kexec.tar.gz -C /tmp/kexec && /tmp/kexec/kexec/run"
+
+echo "Waiting for $TARGET_SSH kexec environment to come up..."
+sleep 8
+for i in $(seq 1 30); do
+  if ssh -p "$SSH_PORT" -i "$WORK_DIR/deploy_key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o BatchMode=yes "$TARGET_SSH" "test -e /etc/NIXOS" 2>/dev/null; then
+    break
+  fi
+  sleep 4
+done
+
 if [ "$CHINA_MIRROR" = "1" ]; then
-  SUBSTITUTERS_OPT="https://mirrors.ustc.edu.cn/nix-channels/store https://cache.nixos.org"
+  echo "Configuring USTC Nix mirror on kexec environment..."
+  ssh -p "$SSH_PORT" -i "$WORK_DIR/deploy_key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$TARGET_SSH" '
+    cp -L /etc/nix/nix.conf /tmp/nix.conf.new
+    sed -i "s|^substituters =.*|substituters = https://mirrors.ustc.edu.cn/nix-channels/store https://cache.nixos.org/|" /tmp/nix.conf.new
+    printf "http2 = false\nhttp-connections = 8\n" >> /tmp/nix.conf.new
+    rm -f /etc/nix/nix.conf
+    mv /tmp/nix.conf.new /etc/nix/nix.conf
+    systemctl restart nix-daemon 2>/dev/null || true
+  '
 fi
 
-echo "Running nixos-anywhere from linux/amd64 container..."
+echo "Partitioning disk, installing NixOS from cached builder, and rebooting..."
 docker run --rm --platform linux/amd64 \
-  -v "$CACHE_DIR:/work/cache:ro" \
   -v "$WORK_DIR:/work/tmp:ro" \
   "$BUILDER_IMAGE" sh -eu -c "
     NIX_BIN=\$(ls -1 /nix/store/*-nix-*/bin/nix | head -n 1)
     export PATH=\"\$(dirname \"\$NIX_BIN\"):\$PATH\"
     install -m 0600 /work/tmp/deploy_key /tmp/deploy_key
-    nix run github:nix-community/nixos-anywhere -- \
-      --store-paths '$DISKO_PATH' '$TOPLEVEL_PATH' \
-      --kexec /work/cache/nixos-kexec-installer-noninteractive-x86_64-linux.tar.gz \
-      --ssh-port '$SSH_PORT' \
-      --option substituters '$SUBSTITUTERS_OPT' \
-      -i /tmp/deploy_key \
-      '$TARGET_SSH'
+    export NIX_SSHOPTS=\"-p '$SSH_PORT' -i /tmp/deploy_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null\"
+
+    nix copy --no-check-sigs --substitute-on-destination --to 'ssh-ng://$TARGET_SSH' '$DISKO_PATH'
+    ssh \$NIX_SSHOPTS '$TARGET_SSH' '$DISKO_PATH'
+
+    # First pass pulls upstream packages via target mirror (fast inbound); second pass pushes any fallback paths directly from local cache.
+    nix copy --no-check-sigs --substitute-on-destination --to 'ssh-ng://$TARGET_SSH?remote-store=local%3Froot%3D/mnt' '$TOPLEVEL_PATH' \
+      || nix copy --no-check-sigs --to 'ssh-ng://$TARGET_SSH?remote-store=local%3Froot%3D/mnt' '$TOPLEVEL_PATH'
+
+    ssh \$NIX_SSHOPTS '$TARGET_SSH' \"nixos-install --no-root-passwd --no-channel-copy --system '$TOPLEVEL_PATH' && sync && (sleep 2 && umount -R /mnt; reboot) </dev/null >/dev/null 2>&1 &\"
   "
 
 TARGET_HOST="${TARGET_SSH#*@}"
